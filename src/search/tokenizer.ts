@@ -11,10 +11,9 @@ const japaneseSegmenter =
     ? new Intl.Segmenter('ja', { granularity: 'word' })
     : undefined
 
-export const tokenizerVersion = japaneseSegmenter ? 'ja-word-v1' : 'default'
+export const tokenizerVersion = japaneseSegmenter ? 'ja-word-v2' : 'default'
 
-const kana = /[\p{Script=Hiragana}\p{Script=Katakana}]/u
-const han = /\p{Script=Han}/u
+const japaneseScript = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u
 
 export class Tokenizer {
   constructor(private plugin: OmnisearchPlugin) {}
@@ -79,17 +78,25 @@ export class Tokenizer {
     const tokens = [...this.tokenizeChsWord(original), ...urls].filter(Boolean)
 
     // Keep every term in the alternative AND query, including URLs and code.
-    const segmented = original.flatMap(token => {
-      const parts = this.splitJapanese(token)
-      return parts.length ? parts : [token]
-    })
+    const segmented = original
+      .flatMap(token => {
+        const parts = this.splitJapanese(token)
+        return parts.length ? parts : [token]
+      })
+      .concat(urls)
+
+    // Chs Patch can split a term that is a single word in Japanese.
+    const hasAlternative =
+      japaneseSegmenter &&
+      (segmented.length !== tokens.length ||
+        segmented.some((term, i) => term !== tokens[i]))
 
     return {
       combineWith: 'OR',
       queries: [
         { combineWith: 'AND', queries: tokens },
-        ...(segmented.length > original.length
-          ? [{ combineWith: 'AND' as const, queries: [...segmented, ...urls] }]
+        ...(hasAlternative
+          ? [{ combineWith: 'AND' as const, queries: segmented }]
           : []),
         {
           combineWith: 'AND',
@@ -104,10 +111,9 @@ export class Tokenizer {
   }
 
   // Add word boundaries without discarding the original token or changing
-  // the weights of standalone words. Leave Han-only input to Chs Patch if present.
+  // the weights of standalone words.
   private splitJapanese(token: string): string[] {
-    if (!japaneseSegmenter || token.length < 2) return []
-    if (!kana.test(token) && (!han.test(token) || this.plugin.getChsSegmenter())) {
+    if (!japaneseSegmenter || token.length < 2 || !japaneseScript.test(token)) {
       return []
     }
 

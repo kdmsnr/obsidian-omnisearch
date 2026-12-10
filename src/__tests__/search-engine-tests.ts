@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { SearchEngine } from '../search/search-engine'
 import { Query } from '../search/query'
-import type { IndexedDocument } from '../globals'
+import type { ChsSegmenter, IndexedDocument } from '../globals'
 import type OmnisearchPlugin from '../main'
 
 function makeDocument(path: string, content: string): IndexedDocument {
@@ -21,7 +21,10 @@ function makeDocument(path: string, content: string): IndexedDocument {
   }
 }
 
-async function setup(documents: IndexedDocument[]): Promise<SearchEngine> {
+async function setup(
+  documents: IndexedDocument[],
+  chsSegmenter?: ChsSegmenter
+): Promise<SearchEngine> {
   const plugin = {
     settings: {
       fuzziness: '1',
@@ -42,7 +45,7 @@ async function setup(documents: IndexedDocument[]): Promise<SearchEngine> {
     documentsRepository: {
       getDocument: async (path: string) => documents.find(d => d.path === path),
     },
-    getChsSegmenter: () => undefined,
+    getChsSegmenter: () => chsSegmenter,
   } as unknown as OmnisearchPlugin
   const searchEngine = new SearchEngine(plugin)
   await searchEngine.addFromPaths(documents.map(d => d.path))
@@ -104,7 +107,23 @@ describe('SearchEngine', () => {
 
       for (const term of ['図書館', '東京大学図書館']) {
         const results = await search(engine, term)
-        expect(results[0]?.terms).toContain(term)
+        expect(results[0]?.terms ?? [], term).toContain(term)
+      }
+    })
+
+    it('keeps Japanese and Chinese word boundaries independent', async () => {
+      const engine = await setup([makeDocument('a.md', '東京大学図書館')], {
+        cut(word) {
+          if (word === '東京大学図書館') return ['東京大学', '図書', '館']
+          if (word === '図書館') return ['図書', '館']
+          return [word]
+        },
+      })
+
+      // Japanese supplies 大学 and 図書館. Only Chs Patch supplies 東京大学.
+      for (const term of ['大学', '図書館', '東京大学']) {
+        const results = await search(engine, term)
+        expect(results[0]?.terms ?? [], term).toContain(term)
       }
     })
 
