@@ -6,6 +6,16 @@ import type OmnisearchPlugin from '../main'
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- that's how you're supposed to import this package
 const markdownLinkExtractor = require('markdown-link-extractor') as (value: string) => string[]
 
+const japaneseSegmenter =
+  typeof Intl.Segmenter === 'function'
+    ? new Intl.Segmenter('ja', { granularity: 'word' })
+    : undefined
+
+export const tokenizerVersion = japaneseSegmenter ? 'ja-word-v1' : 'default'
+
+const kana = /[\p{Script=Hiragana}\p{Script=Katakana}]/u
+const han = /\p{Script=Han}/u
+
 export class Tokenizer {
   constructor(private plugin: OmnisearchPlugin) {}
 
@@ -32,6 +42,7 @@ export class Tokenizer {
       tokens = [...tokens.flatMap(token => [
         token,
         ...splitHyphens(token),
+        ...this.splitJapanese(token),
         ...(this.plugin.settings.splitCamelCase ? splitCamelCase(token) : []),
       ]), ...words]
 
@@ -64,12 +75,22 @@ export class Tokenizer {
     const urls: string[] = markdownLinkExtractor(text)
     text = urls.reduce((acc, url) => acc.replace(url, ''), text)
 
-    const tokens = [...this.tokenizeTokens(text), ...urls].filter(Boolean)
+    const original = this.tokenizeTokens(text, { skipChs: true }).filter(Boolean)
+    const tokens = [...this.tokenizeChsWord(original), ...urls].filter(Boolean)
+
+    // Keep every term in the alternative AND query, including URLs and code.
+    const segmented = original.flatMap(token => {
+      const parts = this.splitJapanese(token)
+      return parts.length ? parts : [token]
+    })
 
     return {
       combineWith: 'OR',
       queries: [
         { combineWith: 'AND', queries: tokens },
+        ...(segmented.length > original.length
+          ? [{ combineWith: 'AND' as const, queries: [...segmented, ...urls] }]
+          : []),
         {
           combineWith: 'AND',
           queries: this.tokenizeWords(text).filter(Boolean),
@@ -80,6 +101,21 @@ export class Tokenizer {
           : []),
       ],
     }
+  }
+
+  // Add word boundaries without discarding the original token or changing
+  // the weights of standalone words. Leave Han-only input to Chs Patch if present.
+  private splitJapanese(token: string): string[] {
+    if (!japaneseSegmenter || token.length < 2) return []
+    if (!kana.test(token) && (!han.test(token) || this.plugin.getChsSegmenter())) {
+      return []
+    }
+
+    const words: string[] = []
+    for (const { segment, isWordLike } of japaneseSegmenter.segment(token)) {
+      if (isWordLike) words.push(segment)
+    }
+    return words.length > 1 ? words : []
   }
 
   private tokenizeWords(text: string, { skipChs = false } = {}): string[] {

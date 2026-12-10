@@ -51,6 +51,63 @@ async function setup(documents: IndexedDocument[]): Promise<SearchEngine> {
 
 describe('SearchEngine', () => {
   describe('search', () => {
+    const search = (engine: SearchEngine, text: string) =>
+      engine.search(
+        new Query(text, {
+          ignoreDiacritics: true,
+          ignoreArabicDiacritics: false,
+        }),
+        { prefixLength: 1 }
+      )
+
+    it('finds a Japanese word inside prose, including kana-only text', async () => {
+      const engine = await setup([
+        makeDocument('a.md', 'おいしいショートケーキだよ！'),
+        makeDocument('b.md', '新作のショートケーキの写真'),
+        makeDocument('c.md', '苺ショートケーキを食べた'),
+        makeDocument('d.md', '今日はショートケーキを買った。'),
+        makeDocument('e.md', '今日はチーズケーキを買った。'),
+      ])
+
+      const results = await search(engine, 'ショートケーキ')
+      expect(results.map(r => r.id).sort()).toEqual([
+        'a.md',
+        'b.md',
+        'c.md',
+        'd.md',
+      ])
+    })
+
+    it('segments Japanese queries and keeps the other search terms required', async () => {
+      const engine = await setup([
+        makeDocument('a.md', 'menu 今日は苺のショートケーキを食べた'),
+        makeDocument('b.md', '今日は苺のショートケーキを食べた'),
+        makeDocument('c.md', 'menu 今日は苺のタルトを食べた'),
+      ])
+
+      const results = await search(engine, 'menu 苺のショートケーキ')
+      expect(results.map(r => r.id)).toEqual(['a.md'])
+    })
+
+    it('keeps quoted Japanese phrases contiguous', async () => {
+      const engine = await setup([
+        makeDocument('a.md', '今日は苺のショートケーキを食べた'),
+        makeDocument('b.md', '苺のタルトとショートケーキ'),
+      ])
+
+      const results = await search(engine, '"苺のショートケーキ"')
+      expect(results.map(r => r.id)).toEqual(['a.md'])
+    })
+
+    it('finds kanji-only words and keeps the original token searchable', async () => {
+      const engine = await setup([makeDocument('a.md', '東京大学図書館')])
+
+      for (const term of ['図書館', '東京大学図書館']) {
+        const results = await search(engine, term)
+        expect(results[0]?.terms).toContain(term)
+      }
+    })
+
     it('should filter by extension regardless of its case', async () => {
       // Arrange
       const searchEngine = await setup([

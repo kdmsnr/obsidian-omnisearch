@@ -3,6 +3,7 @@ import type { AsPlainObject } from 'minisearch'
 import type { DocumentRef } from './globals'
 import { Notice } from 'obsidian'
 import type OmnisearchPlugin from './main'
+import { tokenizerVersion } from './search/tokenizer'
 
 export class Database extends Dexie {
   public static readonly dbVersion = 10
@@ -10,6 +11,7 @@ export class Database extends Dexie {
   minisearch!: Dexie.Table<
     {
       date: string
+      tokenizerVersion?: string
       paths: DocumentRef[]
       data: AsPlainObject
     },
@@ -39,7 +41,8 @@ export class Database extends Dexie {
   } | null> {
     try {
       const cachedIndex = (await this.plugin.database.minisearch.toArray())[0]
-      return cachedIndex
+      // Reindex unchanged notes after a tokenizer change, keeping search history.
+      return cachedIndex?.tokenizerVersion === tokenizerVersion ? cachedIndex : null
     } catch (e) {
       new Notice(
         'Omnisearch - Cache missing or invalid. Some freezes may occur while Omnisearch indexes your vault.'
@@ -57,6 +60,7 @@ export class Database extends Dexie {
     await database.minisearch.clear()
     await database.minisearch.add({
       date: new Date().toISOString(),
+      tokenizerVersion,
       paths,
       data: minisearchJson,
     })
