@@ -1,6 +1,6 @@
 import Dexie from 'dexie'
 import type { AsPlainObject } from 'minisearch'
-import type { DocumentRef } from './globals'
+import type { IndexedDocumentRef } from './globals'
 import { Notice } from 'obsidian'
 import type OmnisearchPlugin from './main'
 import { tokenizerVersion } from './search/tokenizer'
@@ -12,7 +12,7 @@ export class Database extends Dexie {
     {
       date: string
       tokenizerVersion?: string
-      paths: DocumentRef[]
+      paths: IndexedDocumentRef[]
       data: AsPlainObject
     },
     string
@@ -36,7 +36,7 @@ export class Database extends Dexie {
   //#endregion Table declarations
 
   public async getMinisearchCache(): Promise<{
-    paths: DocumentRef[]
+    paths: IndexedDocumentRef[]
     data: AsPlainObject
   } | null> {
     try {

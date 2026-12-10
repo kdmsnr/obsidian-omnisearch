@@ -50,6 +50,8 @@ export const enum RecencyCutoff {
 
 export type DocumentRef = { path: string; mtime: number }
 
+export type IndexedDocumentRef = DocumentRef & { japaneseText: string }
+
 export type IndexedDocument = {
   path: string
   basename: string

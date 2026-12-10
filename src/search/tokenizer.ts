@@ -1,6 +1,17 @@
 import type { QueryCombination } from 'minisearch'
-import { BRACKETS_AND_SPACE, chsRegex, SPACE_OR_PUNCTUATION } from '../globals'
-import { logVerbose, removeBase64Images, splitCamelCase, splitHyphens } from '../tools/utils'
+import {
+  BRACKETS_AND_SPACE,
+  chsRegex,
+  type IndexedDocument,
+  SPACE_OR_PUNCTUATION,
+} from '../globals'
+import {
+  logVerbose,
+  removeBase64Images,
+  removeDiacritics,
+  splitCamelCase,
+  splitHyphens,
+} from '../tools/utils'
 import type OmnisearchPlugin from '../main'
 
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- that's how you're supposed to import this package
@@ -11,12 +22,34 @@ const japaneseSegmenter =
     ? new Intl.Segmenter('ja', { granularity: 'word' })
     : undefined
 
-export const tokenizerVersion = japaneseSegmenter ? 'ja-word-v2' : 'default'
+export const tokenizerVersion = japaneseSegmenter ? 'ja-substring-v1' : 'substring-v1'
 
-const japaneseScript = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u
+export const japaneseScript = /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u
 
 export class Tokenizer {
   constructor(private plugin: OmnisearchPlugin) {}
+
+  // Cache just the lines that can match a Japanese term. Separators prevent
+  // matches across fields or lines, even after dropping unrelated lines.
+  public japaneseText(doc: IndexedDocument): string {
+    const text = [
+      doc.path,
+      doc.aliases,
+      doc.displayTitle,
+      doc.headings1,
+      doc.headings2,
+      doc.headings3,
+      ...doc.tags,
+      ...removeBase64Images(doc.content).split('\n'),
+    ]
+      .filter(line => japaneseScript.test(line))
+      .join('\n')
+    const { ignoreDiacritics, ignoreArabicDiacritics } = this.plugin.settings
+    return (ignoreDiacritics
+      ? removeDiacritics(text, ignoreArabicDiacritics)
+      : text
+    ).toLowerCase()
+  }
 
   /**
    * Tokenization for indexing will possibly return more tokens than the original text.

@@ -1,8 +1,13 @@
-import MiniSearch, { type AsPlainObject, type Options } from 'minisearch'
+import MiniSearch, {
+  type AsPlainObject,
+  type Options,
+  type SearchOptions,
+} from 'minisearch'
 import {
   RecencyCutoff,
   type DocumentRef,
   type IndexedDocument,
+  type IndexedDocumentRef,
   type ResultNote,
 } from '../globals'
 
@@ -18,7 +23,7 @@ import { Notice } from 'obsidian'
 import type { Query } from './query'
 import { sortBy } from 'es-toolkit/compat'
 import type OmnisearchPlugin from '../main'
-import { Tokenizer } from './tokenizer'
+import { japaneseScript, Tokenizer } from './tokenizer'
 
 /**
  * Minisearch types `SearchResult.id` as `any`, but Omnisearch always uses note
@@ -39,8 +44,7 @@ type SearchResultWithPath = {
 export class SearchEngine {
   private tokenizer: Tokenizer
   private minisearch: MiniSearch
-  /** Map<path, mtime> */
-  private indexedDocuments: Map<string, number> = new Map()
+  private indexedDocuments = new Map<string, IndexedDocumentRef>()
 
   // private previousResults: SearchResult[] = []
   // private previousQuery: Query | null = null
@@ -61,10 +65,10 @@ export class SearchEngine {
         cache.data,
         this.getOptions()
       )
-      this.indexedDocuments = new Map(cache.paths.map(o => [o.path, o.mtime]))
+      this.indexedDocuments = new Map(cache.paths.map(doc => [doc.path, doc]))
       return true
     }
-    console.log('Omnisearch - No cache found')
+    logVerbose('Omnisearch - No cache found')
     return false
   }
 
@@ -80,16 +84,11 @@ export class SearchEngine {
     const docsMap = new Map(docs.map(d => [d.path, d.mtime]))
 
     const toAdd = docs.filter(
-      d =>
-        !this.indexedDocuments.has(d.path) ||
-        this.indexedDocuments.get(d.path) !== d.mtime
+      d => this.indexedDocuments.get(d.path)?.mtime !== d.mtime
     )
-
-    const toRemove = [...this.indexedDocuments]
-      .filter(
-        ([path, mtime]) => !docsMap.has(path) || docsMap.get(path) !== mtime
-      )
-      .map(o => ({ path: o[0], mtime: o[1] }))
+    const toRemove = Array.from(this.indexedDocuments.values())
+      .filter(d => docsMap.get(d.path) !== d.mtime)
+      .map(({ path, mtime }) => ({ path, mtime }))
     return { toAdd, toRemove }
   }
 
@@ -119,15 +118,19 @@ export class SearchEngine {
     const chunkedDocs = chunkArray(documents, 500)
     for (const docs of chunkedDocs) {
       logVerbose('Indexing into search engine', docs)
-      // Update the list of indexed docs
-      docs.forEach(doc => this.indexedDocuments.set(doc.path, doc.mtime))
-
       // Discard files that may have been already added (though it shouldn't happen)
       const alreadyAdded = docs.filter(doc => this.minisearch.has(doc.path))
       this.removeFromPaths(alreadyAdded.map(o => o.path))
 
       // Add docs to minisearch
       await this.minisearch.addAllAsync(docs)
+      for (const doc of docs) {
+        this.indexedDocuments.set(doc.path, {
+          path: doc.path,
+          mtime: doc.mtime,
+          japaneseText: this.tokenizer.japaneseText(doc),
+        })
+      }
 
       // A file may have been deleted while we were reading/indexing it.
       // Its delete handler ran before the doc was in minisearch,
@@ -151,6 +154,65 @@ export class SearchEngine {
     // Make sure to not discard a file that we don't have
     const existing = paths.filter(p => this.minisearch.has(p))
     this.minisearch.discardAll(existing)
+  }
+
+  // The query parser keeps quoted phrases together and splits unquoted
+  // text on whitespace. Require every Japanese term as a literal substring.
+  private searchJapanese(
+    terms: string[],
+    other: string[],
+    options: SearchOptions,
+    singleFilePath?: string
+  ): SearchResultWithPath[] {
+    // English words still use the normal prefix, fuzzy, and code searches.
+    const required = other.length
+      ? new Map(
+          this.minisearch
+            .search(
+              {
+                combineWith: 'AND',
+                queries: other.map(term => this.tokenizer.tokenizeForSearch(term)),
+              },
+              options
+            )
+            .map(result => [result.id as string, result])
+        )
+      : null
+
+    const matches = new Map<string, SearchResultWithPath>()
+    for (const { path, mtime, japaneseText } of this.indexedDocuments.values()) {
+      if (singleFilePath && singleFilePath !== path) continue
+      const hit = required?.get(path)
+      if (required && !hit) continue
+      if (!terms.every(term => japaneseText.includes(term))) continue
+
+      const fields = this.minisearch.getStoredFields(path)
+      matches.set(path, {
+        id: path,
+        score: hit?.score ?? options.boostDocument?.(path, terms[0], { mtime }) ?? 1,
+        terms: [...terms, ...(hit?.terms ?? [])],
+        queryTerms: [...terms, ...(hit?.queryTerms ?? [])],
+        match: hit?.match ?? {},
+        tags: fields?.tags as string[] | undefined,
+      })
+    }
+    if (!matches.size) return []
+
+    // Word matches improve the rank, but missing word boundaries never veto
+    // a literal match. Highlight the input, not the terms used for scoring.
+    const tokens = this.tokenizer.tokenizeForSearch(terms.join(' '))
+    const ranked: SearchResultWithPath[] = this.minisearch.search(tokens, {
+      ...options,
+      prefix: false,
+      fuzzy: false,
+      boostDocument: (id: string, term, fields) =>
+        matches.has(id) ? (options.boostDocument?.(id, term, fields) ?? 1) : 0,
+    })
+    for (const result of ranked) {
+      const match = matches.get(result.id)
+      if (match) match.score += result.score
+    }
+    return Array.from(matches.values())
   }
 
   /**
@@ -184,9 +246,7 @@ export class SearchEngine {
         break
     }
 
-    const searchTokens = this.tokenizer.tokenizeForSearch(query.segmentsToStr())
-    logVerbose(JSON.stringify(searchTokens, null, 1))
-    let results: SearchResultWithPath[] = this.minisearch.search(searchTokens, {
+    const searchOptions: SearchOptions = {
       prefix: term => term.length >= options.prefixLength,
       // length <= 3: no fuzziness
       // length <= 5: fuzziness of 10%
@@ -226,7 +286,22 @@ export class SearchEngine {
           1 + Math.exp(cutoff[settings.recencyBoost] * (daysElapsed / 1000))
         )
       },
-    })
+    }
+
+    const japanese = query.query.text.filter(term => japaneseScript.test(term))
+    let results: SearchResultWithPath[]
+    if (japanese.length) {
+      const other = query.query.text.filter(term => !japaneseScript.test(term))
+      results = this.searchJapanese(
+        japanese,
+        other,
+        searchOptions,
+        options.singleFilePath
+      )
+    } else {
+      const tokens = this.tokenizer.tokenizeForSearch(query.segmentsToStr())
+      results = this.minisearch.search(tokens, searchOptions)
+    }
 
     logVerbose(`Found ${results.length} results`, results)
 
@@ -567,11 +642,8 @@ export class SearchEngine {
   /**
    * For cache saving
    */
-  public getSerializedIndexedDocuments(): { path: string; mtime: number }[] {
-    return Array.from(this.indexedDocuments).map(([path, mtime]) => ({
-      path,
-      mtime,
-    }))
+  public getSerializedIndexedDocuments(): IndexedDocumentRef[] {
+    return Array.from(this.indexedDocuments.values())
   }
 
   private getOptions(): Options<IndexedDocument> {
